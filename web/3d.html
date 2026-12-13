@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Monitor 3D</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:#05060d;color:#ecebe7;font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+#stage{position:fixed;inset:0}
+#labels{position:fixed;inset:0;pointer-events:none}
+.hud{position:fixed;z-index:5;background:rgba(18,18,24,.74);border:1px solid rgba(255,255,255,.08);border-radius:12px;padding:10px 14px;backdrop-filter:blur(8px)}
+#top{top:14px;left:14px;display:flex;gap:20px;align-items:center;flex-wrap:wrap;max-width:calc(100% - 28px)}
+#top h1{font-size:15px;margin:0;font-weight:600;display:flex;align-items:center;gap:8px;white-space:nowrap}
+.live{width:8px;height:8px;border-radius:50%;background:#666}.live.on{background:#2f9e5b;box-shadow:0 0 8px #2f9e5b}
+.stat .v{font-size:20px;font-weight:600;line-height:1.1}.stat .l{font-size:11px;color:#9a988f;white-space:nowrap}
+#lim{font-size:12px;color:#b5b3ac;white-space:nowrap;padding-left:16px;border-left:1px solid rgba(255,255,255,.1)}
+#lim b{color:#ecebe7;font-weight:600}
+#ctrl{bottom:14px;right:14px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end;max-width:min(760px,calc(100% - 28px))}
+#ctrl a,#ctrl button{color:#ecebe7;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);border-radius:8px;padding:5px 10px;font:inherit;font-size:12px;cursor:pointer;text-decoration:none;white-space:nowrap}
+#ctrl button.on{background:#ecebe7;color:#111}
+.kbd{font-size:10.5px;opacity:.55;margin-left:5px}
+#attn{top:84px;left:14px;width:330px;max-height:calc(100% - 190px);overflow:auto;display:none;padding:10px 12px}
+#attn h3{margin:0 0 6px;font-size:13px;font-weight:600;color:#f0a92c}
+.ai{display:flex;gap:9px;align-items:flex-start;padding:7px 8px;border-radius:8px;cursor:pointer;margin-top:4px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.06)}
+.ai:hover{background:rgba(255,255,255,.08)}
+.ai .ic{width:22px;height:22px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;color:#fff}
+.ai .tx{min-width:0;flex:1}
+.ai .nm{font-weight:600;font-size:12.5px;word-break:break-word}
+.ai .ds{font-size:11.5px;color:#b5b3ac;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word}
+.ai .go{font-size:11px;color:#9ab8ff;white-space:nowrap;align-self:center}
+#card{top:84px;right:14px;width:350px;max-height:calc(100% - 190px);overflow:hidden;display:none;pointer-events:none}
+#card h2{font-size:15px;margin:0 0 2px;font-weight:600;word-break:break-word}
+#card .sub{color:#9a988f;font-size:12px;margin-bottom:6px;word-break:break-word}
+#card .ag{border-top:1px solid rgba(255,255,255,.08);padding:6px 0}
+#card .ag .n{font-weight:600}
+#card .ag .m{font-size:12px;color:#c9c7c0}
+#card .ag .a{font:11.5px/1.35 ui-monospace,Consolas,monospace;color:#b5b3ac;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word}
+#card .hint{font-size:11.5px;color:#9ab8ff;margin-top:6px}
+#legend{bottom:14px;left:14px;font-size:11.5px;color:#b5b3ac;max-width:420px}
+#legend .row{display:flex;flex-wrap:wrap;gap:3px 12px;margin:2px 0}
+#legend b{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:-1px}
+#legend .t{color:#7d7b75;margin-right:2px}
+body.ui-off .hud:not(#ctrl){display:none!important}
+body.ui-off #ctrl{background:transparent;border-color:transparent;backdrop-filter:none;padding:6px}
+body.ui-off #ctrl > :not(#bUi){display:none}
+body.ui-off #bUi{opacity:.45}
+body.ui-off #bUi:hover{opacity:1}
+
+.isl{width:max-content;max-width:230px;text-align:center;font-size:12px;line-height:1.3;padding-top:6px;text-shadow:0 1px 3px #000,0 0 7px #000}
+.isl .n{font-weight:600;font-size:13px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word}
+.isl .st{display:inline-block;white-space:nowrap;font-size:10.5px;font-weight:600;padding:1px 8px;border-radius:10px;color:#fff;text-shadow:none;margin-top:3px}
+.isl .m{font-size:11.5px;margin-top:3px;color:#c9c7c0}
+.isl .a{font:11px ui-monospace,Consolas,monospace;color:#a09e98;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:230px;margin:2px auto 0}
+.isl .sb{font-size:11px;color:#b5b3ac;margin-top:2px}
+.isl.lod-far .n{font-size:11.5px}
+.isl.lod-far .m,.isl.lod-far .a,.isl.lod-far .sb{display:none}
+.isl.lod-tiny .st,.isl.lod-tiny .m,.isl.lod-tiny .a,.isl.lod-tiny .sb{display:none}
+.isl.lod-tiny .n{font-size:10.5px;font-weight:500;-webkit-line-clamp:1}
+.isl.lod-tiny{padding-top:3px}
+.isl.gone{opacity:.5}
+.isl.hov .n{color:#fff;text-decoration:underline}
+.eff{display:inline-flex;align-items:flex-end;gap:2px;height:10px;margin:0 4px 0 6px;vertical-align:-1px}
+.eff i{width:3px;border-radius:1px;background:rgba(255,255,255,.2)}.eff i.f{background:#ecebe7}
+.eff i:nth-child(1){height:3px}.eff i:nth-child(2){height:5px}.eff i:nth-child(3){height:6.5px}.eff i:nth-child(4){height:8px}.eff i:nth-child(5){height:10px}
+.moonl{font-size:10.5px;line-height:1.25;text-align:center;max-width:150px;padding-top:9px;text-shadow:0 1px 3px #000,0 0 6px #000}
+.moonl .n{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.moonl .a{font:10px ui-monospace,Consolas,monospace;color:#a09e98;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.zonel{font-size:13px;font-weight:600;white-space:nowrap;padding:0 0 4px 2px;text-shadow:0 1px 4px #000,0 0 10px #000}
+#err{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#b5b3ac;font-size:15px;text-align:center;padding:30px}
+@media (max-width:900px){#legend{display:none}#attn{width:260px}#card{width:260px}}
+@media (max-width:640px){
+  #top{top:8px;left:8px;right:8px;max-width:none;gap:6px 14px;padding:8px 10px}
+  #top h1{font-size:13px;width:100%}
+  .stat .v{font-size:16px}.stat .l{font-size:10px}
+  #lim{border-left:0;padding-left:0}
+  #attn{top:auto;bottom:56px;left:8px;right:8px;width:auto;max-height:30%}
+  #card{display:none!important}
+  #ctrl{left:8px;right:8px;bottom:8px;max-width:none;flex-wrap:nowrap;overflow-x:auto;justify-content:flex-start;padding:6px}
+  #ctrl a,#ctrl button{padding:8px 12px}
+  .kbd{display:none}
+  .isl,.isl .a{max-width:170px}
+}
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="labels"></div>
+<div id="top" class="hud">
+  <h1><span class="live" id="live"></span>Сесії Claude · 3D</h1>
+  <div class="stat"><div class="v" id="sLive">–</div><div class="l">запущено</div></div>
+  <div class="stat"><div class="v" id="sBusy">–</div><div class="l">працюють</div></div>
+  <div class="stat"><div class="v" id="sSubs">–</div><div class="l">субагентів у роботі</div></div>
+  <div class="stat"><div class="v" id="sAttn" style="color:#f0a92c">–</div><div class="l">потрібна відповідь</div></div>
+  <div id="lim"></div>
+</div>
+<div id="attn" class="hud"></div>
+<div id="card" class="hud"></div>
+<div id="legend" class="hud"></div>
+<div id="ctrl" class="hud">
+  <button id="bAuto" class="on">автокадр<span class="kbd">A</span></button>
+  <button id="bTour">тур по сесіях<span class="kbd">T</span></button>
+  <button id="bMotion" class="on">рух камери<span class="kbd">R</span></button>
+  <button id="bDone">завершені субагенти</button>
+  <button id="bGone" class="on">закриті сесії</button>
+  <button id="bUi">сховати інтерфейс<span class="kbd">H</span></button>
+  <button id="bFull">на весь екран<span class="kbd">F</span></button>
+  <a href="/">2D вигляд</a>
+</div>
+<div id="err"></div>
+
+<script type="module" src="./src/space.ts"></script>
+</body>
+</html>
