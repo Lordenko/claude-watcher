@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { Control, type HookOutput } from '../src/core/control.js';
 import { loadConfig } from '../src/config.js';
-import { tempConfig } from './helpers.js';
+import { sleep, tempConfig } from './helpers.js';
 
 const hook = (c: Control, kind: 'hook' | 'ask', ev: object) =>
   new Promise<HookOutput>((resolve) => { c.onHook(kind, ev, resolve); });
@@ -76,6 +79,49 @@ test('a reply reaches a waiting Stop hook, and queued replies go out on the next
   const freed = hook(c, 'hook', { session_id: 's5', hook_event_name: 'Stop' });
   c.action({ sid: 's5', action: 'control', on: false });
   assert.equal(await freed, null);
+});
+
+test('a waiting Stop lets go as soon as Claude Code queues something itself', async () => {
+  const cfg = tempConfig({ CONTROL_DEFAULT: 'true', HOST_CLAUDE_DIR: '/home/someone/.claude' });
+  const c = new Control(cfg);
+  c.queuePollMs = 10;
+  const ends: string[] = [];
+  c.on('resolved', (_sid, kind, _id, how) => { if (kind === 'reply') ends.push(how); });
+  const file = path.join(cfg.claudeDir, 'projects', 'p', 's6.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const enqueue = JSON.stringify({ type: 'queue-operation', operation: 'enqueue', content: '<task-notification>…</task-notification>' }) + '\n';
+  fs.writeFileSync(file, enqueue); // queued before the turn ended: already taken care of
+  // the hook gives the host's path; inside Docker the same file is under CLAUDE_CONFIG_DIR
+  let done = false;
+  const out = hook(c, 'hook', { session_id: 's6', hook_event_name: 'Stop', transcript_path: '/home/someone/.claude/projects/p/s6.jsonl' });
+  out.then(() => { done = true; });
+  fs.appendFileSync(file, '{"type":"system","subtype":"stop_hook_summary"}\n' + enqueue.slice(0, 20));
+  await sleep(60);
+  assert.equal(done, false, 'other records and a half-written line do not end the wait');
+  assert.ok(c.view('s6')!.awaiting);
+  fs.appendFileSync(file, enqueue.slice(20));
+  assert.equal(await out, null);
+  assert.deepEqual(ends, ['resumed']);
+  assert.equal(c.view('s6')!.awaiting, null);
+  assert.equal(c.view('s6')!.busy, true, 'Claude goes on with what was queued');
+
+  // without transcript_path the transcript is found by the session id
+  const again = hook(c, 'hook', { session_id: 's6', hook_event_name: 'Stop' });
+  await sleep(30);
+  fs.appendFileSync(file, enqueue);
+  assert.equal(await again, null);
+  assert.deepEqual(ends, ['resumed', 'resumed']);
+
+  // a file outside the Claude folder is never read
+  const outside = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-out-')), 's7.jsonl');
+  fs.writeFileSync(outside, '');
+  const held = hook(c, 'hook', { session_id: 's7', hook_event_name: 'Stop', transcript_path: outside });
+  fs.appendFileSync(outside, enqueue);
+  await sleep(60);
+  assert.ok(c.view('s7')!.awaiting);
+  c.action({ sid: 's7', action: 'control', on: false });
+  assert.equal(await held, null);
+  assert.deepEqual(ends, ['resumed', 'resumed', 'cancelled']);
 });
 
 test('plan limits from the status line and from the app format', () => {

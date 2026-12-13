@@ -39,6 +39,7 @@ export async function startBot(cfg: Config, control: Control, monitor: Monitor, 
   const msgSession = new Map<string, string>();               // "chat:msg" -> session id, for replies
   const asks = new Map<number, AskState>();
   const perms = new Map<number, PermState>();
+  const stops = new Map<number, { text: string; sent: Promise<Sent[]> }>(); // turn ends that wait for a reply here
   const remember = (sid: string, sent: Sent) => {
     msgSession.set(`${sent.chat}:${sent.msg}`, sid);
     if (msgSession.size > 2000) msgSession.delete(msgSession.keys().next().value!);
@@ -133,11 +134,23 @@ export async function startBot(cfg: Config, control: Control, monitor: Monitor, 
     const tail = info.awaiting
       ? `\n\n💬 Claude чекає твоєї відповіді тут до ${Math.round(cfg.replyWaitMs / 60000)} хв. Відповідай reply'єм на це повідомлення.`
       : '\n\nReply на це повідомлення стане в чергу й дійде, коли Claude наступного разу завершить хід. Увімкни керування, щоб після ходу Claude чекав твоєї відповіді тут.';
-    await broadcast(head + msg + tail, info.awaiting ? undefined : controlButton(info.sid, !!s?.hooks?.control), info.sid);
+    const sent = broadcast(head + msg + tail, info.awaiting ? undefined : controlButton(info.sid, !!s?.hooks?.control), info.sid);
+    if (info.awaiting) stops.set(info.id, { text: head + msg, sent });
+    await sent;
   });
 
   // --- outcomes: update the messages so stale buttons disappear ---
   control.on('resolved', async (sid, kind, id, how) => {
+    if (kind === 'reply') {
+      const st = stops.get(id); if (!st) return;
+      stops.delete(id);
+      const queued = 'Reply стане в чергу й дійде, коли Claude наступного разу завершить хід.';
+      const label = how === 'answered' ? '📨 Відповідь надіслано Claude'
+        : how === 'resumed' ? `↪️ Claude продовжив роботу сам: прийшов результат фонового завдання або нове повідомлення в сесії. ${queued}`
+          : how === 'timeout' ? `⌛ Час очікування минув. ${queued}`
+            : `⌛ Claude більше не чекає відповіді тут. ${queued}`;
+      return void (await editAll(await st.sent, `${st.text}\n\n<b>${label}</b>`));
+    }
     const label = how === 'allowed' ? '✅ Дозволено' : how === 'denied' ? '⛔ Відхилено' : how === 'answered in the session' ? '↪️ Відповіли в самій сесії' : how === 'cancelled' ? '⌛ Запит більше не актуальний' : '✅ Відповідь надіслано';
     if (kind === 'permission') {
       const p = perms.get(id); if (!p) return;
@@ -249,7 +262,8 @@ export async function startBot(cfg: Config, control: Control, monitor: Monitor, 
     }
     const r = control.action({ sid, action: 'reply', text });
     if (!r.ok) return void (await ctx.reply(`⚠️ ${r.error}`));
-    await ctx.reply(r.delivered ? '📨 Надіслано Claude' : '🕓 Повідомлення в черзі: дійде, коли Claude наступного разу завершить хід. Щоб він чекав твоєї відповіді тут, увімкни керування (/sessions).');
+    await ctx.reply(r.delivered ? '📨 Надіслано Claude' : '🕓 Повідомлення в черзі: дійде, коли Claude наступного разу завершить хід.' +
+      (control.view(sid)?.control ? '' : ' Щоб він чекав твоєї відповіді тут, увімкни керування (/sessions).'));
   });
 
   bot.catch((e) => console.error('[telegram]', e.error instanceof Error ? e.error.message : e.error));
