@@ -1,5 +1,7 @@
 // The bot runs against a fake Telegram API: every API call is recorded, updates are fed in by hand.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { test } from 'node:test';
 import { Control, type HookOutput } from '../src/core/control.js';
 import { Monitor } from '../src/core/monitor.js';
@@ -105,6 +107,29 @@ test('finished work is reported, and a reply to it is delivered to the waiting s
   await t.send.text('Тепер оновлення README', done.result.message_id);
   assert.match(((await stop) as any).reason, /Тепер оновлення README$/);
   assert.match(t.sent().at(-1)!.payload.text, /Надіслано Claude/);
+});
+
+test('when Claude goes on by itself, the waiting message says so and replies queue up', async () => {
+  const t = await setup();
+  t.control.queuePollMs = 10;
+  t.control.action({ sid: 'sF', action: 'control', on: true });
+  const file = path.join(t.cfg.claudeDir, 'projects', 'p', 'sF.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '');
+  const stop = t.hook('hook', { session_id: 'sF', hook_event_name: 'Stop', transcript_path: file, last_assistant_message: 'Чекаю на агента.' });
+  await sleep(20);
+  const done = t.sent().at(-1)!;
+  assert.match(done.payload.text, /чекає твоєї відповіді/);
+  // a background agent reports back: Claude Code queues its message
+  fs.appendFileSync(file, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', content: '<agent-message from="a1">звіт</agent-message>' }) + '\n');
+  assert.equal(await stop, null);
+  await sleep(20);
+  const edit = t.calls.find((c) => c.method === 'editMessageText')!;
+  assert.equal(edit.payload.message_id, done.result.message_id);
+  assert.match(edit.payload.text, /Чекаю на агента[\s\S]*продовжив роботу сам/);
+  assert.doesNotMatch(edit.payload.text, /чекає твоєї відповіді/);
+  await t.send.text('ок', done.result.message_id);
+  assert.equal(t.sent().at(-1)!.payload.text, '🕓 Повідомлення в черзі: дійде, коли Claude наступного разу завершить хід.');
 });
 
 test('plain text goes to the only session that waits for an answer', async () => {

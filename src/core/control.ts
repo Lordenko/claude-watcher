@@ -2,6 +2,7 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import type { Config } from '../config.js';
 import type { ActionRequest, ActionResult, HookView, LimitWindow, LimitsView, Question } from '../shared/types.js';
 
@@ -25,17 +26,59 @@ interface SessionHooks {
   ask: Ask | null;
   notice: { type: string; message: string; at: number } | null;
   awaiting: number | null;
-  stopWaiter: ((text: string | null) => void) | null;
+  stopWaiter: ((text: string | null, how?: StopEnd) => void) | null;
   turnStart: number | null;
 }
 
-export interface StopInfo { sid: string; lastMessage: string; turnSeconds: number | null; awaiting: boolean }
+export interface StopInfo { id: number; sid: string; lastMessage: string; turnSeconds: number | null; awaiting: boolean }
+/**
+ * How a wait for a reply after a turn ended: the reply was delivered, Claude Code queued something
+ * of its own (a background task's result, a message from an agent, text typed in the terminal),
+ * the time ran out, or the wait was dropped (control off, session closed, hook killed).
+ */
+export type StopEnd = 'answered' | 'resumed' | 'timeout' | 'cancelled';
 export interface ControlEvents {
   change: [];
   permission: [sid: string, perm: HookView['perm'] & {}];
   question: [sid: string, ask: HookView['ask'] & {}];
   stop: [info: StopInfo];
   resolved: [sid: string, kind: 'permission' | 'question' | 'reply', id: number, how: string];
+}
+
+/**
+ * Calls `onQueued` once Claude Code queues something for the session: the result of a background task,
+ * a message from an agent, or text typed in the terminal. Each one is a queue-operation record in the
+ * transcript, written at once, while the queue itself waits for the Stop hook to finish.
+ * Returns a function that stops watching.
+ */
+function watchQueue(file: string, everyMs: number, onQueued: () => void): () => void {
+  let offset: number;
+  try { offset = fs.statSync(file).size; } catch { return () => {}; }
+  let rest = '';
+  let dec = new StringDecoder('utf8');
+  const timer = setInterval(() => {
+    let chunk: Buffer;
+    try {
+      const size = fs.statSync(file).size;
+      if (size < offset) { offset = size; rest = ''; dec = new StringDecoder('utf8'); }
+      if (size <= offset) return;
+      chunk = Buffer.alloc(size - offset);
+      const fd = fs.openSync(file, 'r');
+      try { fs.readSync(fd, chunk, 0, chunk.length, offset); } finally { fs.closeSync(fd); }
+      offset = size;
+    } catch { return; }
+    const lines = (rest + dec.write(chunk)).split('\n');
+    rest = lines.pop() ?? '';
+    for (const l of lines) {
+      if (!l.includes('"queue-operation"')) continue;
+      try {
+        const r = JSON.parse(l);
+        if (r.type === 'queue-operation' && r.operation === 'enqueue') { clearInterval(timer); onQueued(); return; }
+      } catch { /* odd line */ }
+    }
+  }, everyMs);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 function trim(v: unknown, n: number): string | null {
@@ -59,6 +102,8 @@ export class Control extends EventEmitter<ControlEvents> {
   private msgSeq = 0;
   private limits: LimitsView | null = null;
   private limitsFile: string;
+  /** How often a held Stop hook checks the transcript for queued work. */
+  queuePollMs = 1000;
 
   constructor(private cfg: Config) {
     super();
@@ -82,6 +127,29 @@ export class Control extends EventEmitter<ControlEvents> {
   }
 
   cwd(id: string): string | null { return this.hooks.get(id)?.cwd ?? null; }
+
+  /**
+   * The session's transcript as this process sees it: the hook gives the host's path, which differs
+   * inside Docker. Only files in the Claude folder are read; without a usable path, looks it up by id.
+   */
+  private transcript(id: string, given: unknown): string | null {
+    const root = this.cfg.claudeDir;
+    if (typeof given === 'string' && given) {
+      let p = path.resolve(given);
+      const host = path.resolve(this.cfg.hostClaudeDir);
+      if (host !== root && p.startsWith(host + path.sep)) p = path.join(root, p.slice(host.length));
+      if (p.startsWith(root + path.sep) && p.endsWith('.jsonl') && fs.existsSync(p)) return p;
+    }
+    if (!/^[\w-]+$/.test(id)) return null;
+    const projects = path.join(root, 'projects');
+    try {
+      for (const d of fs.readdirSync(projects)) {
+        const p = path.join(projects, d, id + '.jsonl');
+        if (fs.existsSync(p)) return p;
+      }
+    } catch { /* no projects yet */ }
+    return null;
+  }
 
   /**
    * Handles one hook event. `respond` is called exactly once, maybe much later when Claude waits
@@ -172,15 +240,28 @@ export class Control extends EventEmitter<ControlEvents> {
           if (text) h.turnStart = Date.now();
           reply(text ? { decision: 'block', reason: 'Нове повідомлення від користувача (надіслано через Claude Watcher):\n\n' + text } : null);
         };
-        const info: StopInfo = { sid: id, lastMessage: String(ev.last_assistant_message || ''), turnSeconds, awaiting: false };
+        const info: StopInfo = { id: ++this.seq, sid: id, lastMessage: String(ev.last_assistant_message || ''), turnSeconds, awaiting: false };
         let continued = false;
         if (h.inbox.length) {
           const text = h.inbox.splice(0).map((m) => m.text).join('\n\n');
           deliver(text); continued = true;
         } else if (h.control) {
           h.awaiting = Date.now(); info.awaiting = true;
-          const t = setTimeout(() => finish(null), this.cfg.replyWaitMs);
-          const finish = (text: string | null) => { clearTimeout(t); h.stopWaiter = null; h.awaiting = null; if (text) h.busy = true; deliver(text); this.emit('change'); };
+          const t = setTimeout(() => finish(null, 'timeout'), this.cfg.replyWaitMs);
+          // Claude Code holds its own queue until this hook returns: let it go as soon as something is queued
+          const file = this.transcript(id, ev.transcript_path);
+          const unwatch = file ? watchQueue(file, this.queuePollMs, () => finish(null, 'resumed')) : () => {};
+          let ended = false;
+          const finish = (text: string | null, how: StopEnd = 'cancelled') => {
+            if (ended) return;
+            ended = true; clearTimeout(t); unwatch();
+            if (h.stopWaiter === finish) { h.stopWaiter = null; h.awaiting = null; }
+            if (text) h.busy = true;
+            if (how === 'resumed') { h.busy = true; h.turnStart = Date.now(); }
+            deliver(text);
+            this.emit('resolved', id, 'reply', info.id, text ? 'answered' : how);
+            this.emit('change');
+          };
           h.stopWaiter = finish;
           cancel = () => finish(null);
         } else reply(null);
@@ -221,7 +302,7 @@ export class Control extends EventEmitter<ControlEvents> {
       case 'reply': {
         const text = String(req.text || '').trim().slice(0, 8000);
         if (!text) { out = { ok: false, error: 'Порожнє повідомлення' }; break; }
-        if (h.stopWaiter) { h.stopWaiter(text); out = { ok: true, delivered: true }; break; }
+        if (h.stopWaiter) { h.stopWaiter(text, 'answered'); out = { ok: true, delivered: true }; break; }
         h.inbox.push({ id: ++this.msgSeq, text, at: Date.now() });
         out = { ok: true, delivered: false };
         break;
