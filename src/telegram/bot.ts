@@ -157,6 +157,7 @@ export async function startBot(cfg: Config, control: Control, monitor: Monitor, 
     const uid = ctx.from?.id;
     if (uid && allowed.has(uid)) return next();
     if (ctx.callbackQuery) return void (await ctx.answerCallbackQuery({ text: 'Доступ заборонено' }).catch(() => {}));
+    if (ctx.message) console.log(`[telegram] доступ заборонено для ${ctx.from?.username ? '@' + ctx.from.username : ctx.from?.first_name ?? '?'} (ID ${uid}). Щоб дозволити, додай ${uid} у TELEGRAM_ALLOWED_IDS.`);
     if (ctx.message) await ctx.reply(`⛔ Доступ заборонено.\nТвій Telegram ID: <code>${uid}</code>\nДодай його в TELEGRAM_ALLOWED_IDS і перезапусти Claude Watcher.`, { parse_mode: 'HTML' });
   });
 
