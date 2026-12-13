@@ -1,0 +1,22 @@
+# docker compose up -d --build
+# Settings go in .env (copy .env.example). Linux hosts only: Docker Desktop on macOS and Windows
+# has no real host network, so there run Claude Watcher without Docker (see README).
+services:
+  watcher:
+    build: .
+    image: claude-watcher
+    container_name: claude-watcher
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      CLAUDE_CONFIG_DIR: /claude
+      # paths written into ~/.claude/settings.json must be the host's, not the container's
+      HOST_CLAUDE_DIR: ${HOME}/.claude
+    # hooks run on the host and call http://127.0.0.1:4317, so the server must share the host's network
+    network_mode: host
+    # Claude Code registers running sessions by PID; seeing host PIDs tells live sessions from closed ones
+    pid: host
+    # run as the host user so ~/.claude (token, limits, settings backup) stays owned by them
+    user: "${UID:-1000}:${GID:-1000}"
+    volumes:
+      - ${HOME}/.claude:/claude
